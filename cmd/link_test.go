@@ -1802,6 +1802,73 @@ func TestLink_SkipsPushForPRNumbersOnly(t *testing.T) {
 	assert.False(t, pushCalled, "push should not be called when all args are PR numbers")
 }
 
+func runLinkRecordingPushes(t *testing.T, localBranches []string, existingPRs map[int]bool, args []string) []string {
+	t.Helper()
+
+	var pushed []string
+	mock := newLinkGitMock(localBranches...)
+	mock.PushFn = func(_ string, branches []string, _, _ bool) error {
+		pushed = append(pushed, branches...)
+		return nil
+	}
+	restore := git.SetOps(mock)
+	defer restore()
+
+	nextPR := 100
+	cfg, outR, errR := config.NewTestConfig()
+	cfg.GitHubClientOverride = &github.MockClient{
+		FindPRByNumberFn: func(n int) (*github.PullRequest, error) {
+			if !existingPRs[n] {
+				return nil, nil
+			}
+			return &github.PullRequest{
+				Number:      n,
+				HeadRefName: fmt.Sprintf("pr-%d-head", n),
+				BaseRefName: "main",
+				URL:         fmt.Sprintf("https://github.com/o/r/pull/%d", n),
+			}, nil
+		},
+		FindPRForBranchFn: func(branch string) (*github.PullRequest, error) {
+			return nil, nil
+		},
+		CreatePRFn: func(base, head, _, _ string, _ bool) (*github.PullRequest, error) {
+			nextPR++
+			return &github.PullRequest{
+				Number:      nextPR,
+				HeadRefName: head,
+				BaseRefName: base,
+				URL:         fmt.Sprintf("https://github.com/o/r/pull/%d", nextPR),
+			}, nil
+		},
+		ListStacksFn:  func() ([]github.RemoteStack, error) { return []github.RemoteStack{}, nil },
+		CreateStackFn: func([]int) (*github.RemoteStack, error) { return &github.RemoteStack{ID: 1, Number: 1}, nil },
+	}
+
+	err := runLink(cfg, &linkOptions{base: "main"}, args)
+	require.NoError(t, err, collectOutput(cfg, outR, errR))
+	return pushed
+}
+
+func TestLink_NumericArgNamingExistingPR_DoesNotPushSameNamedLocalBranch(t *testing.T) {
+	pushed := runLinkRecordingPushes(t, []string{"10"}, map[int]bool{10: true, 20: true}, []string{"10", "20"})
+	assert.Empty(t, pushed, "PR #10 exists, so arg \"10\" resolves to the PR; local branch \"10\" must not be pushed")
+}
+
+func TestLink_NumericArgNamingExistingPR_MixedWithBranch_PushesOnlyBranch(t *testing.T) {
+	pushed := runLinkRecordingPushes(t, []string{"10", "feature"}, map[int]bool{10: true}, []string{"10", "feature"})
+	assert.Equal(t, []string{"feature"}, pushed)
+}
+
+func TestLink_NumericArgWithNoPR_FallsBackToBranchAndIsPushed(t *testing.T) {
+	pushed := runLinkRecordingPushes(t, []string{"10"}, map[int]bool{20: true}, []string{"10", "20"})
+	assert.Equal(t, []string{"10"}, pushed)
+}
+
+func TestLink_PlainBranchArg_IsPushed(t *testing.T) {
+	pushed := runLinkRecordingPushes(t, []string{"feature"}, map[int]bool{20: true}, []string{"feature", "20"})
+	assert.Equal(t, []string{"feature"}, pushed)
+}
+
 func TestLink_PrevalidatesBeforeCreatingPRs(t *testing.T) {
 	// Scenario: branch feat-b has an existing PR #106 in a stack with [104, 105, 106].
 	// User runs: gh stack link feat-a feat-b

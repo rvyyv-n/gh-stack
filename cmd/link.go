@@ -135,14 +135,23 @@ func runLink(cfg *config.Config, opts *linkOptions, args []string) error {
 		return ErrSilent
 	}
 
-	// Phase 1: Push branch args to the remote so PRs can be found/created.
-	if err := pushBranchArgs(cfg, opts, prArgs); err != nil {
+	// Phase 1: Resolve PR URLs and numeric PR arguments before pushing so a
+	// numeric arg that names an existing PR does not push a same-named local
+	// branch.
+	found, err := resolveDirectPRArgs(cfg, client, prArgs)
+	if err != nil {
 		return err
 	}
 
-	// Phase 2: Find existing PRs for all PR args (don't create yet).
+	// Phase 2: Push unresolved branch args to the remote so PRs can be
+	// found/created.
+	if err := pushBranchArgs(cfg, opts, prArgs, found); err != nil {
+		return err
+	}
+
+	// Phase 3: Find existing PRs for remaining branch args (don't create yet).
 	cfg.Printf("Looking up PRs for %d %s...", len(prArgs), plural(len(prArgs), "branch", "branches"))
-	found, err := findExistingPRs(cfg, client, prArgs)
+	found, err = findExistingPRs(cfg, client, prArgs, found)
 	if err != nil {
 		return err
 	}
@@ -440,13 +449,16 @@ func addToStack(cfg *config.Config, client github.ClientOps, stackNumber int, de
 	return nil
 }
 
-// pushBranchArgs pushes all arguments that correspond to local branches
-// to the remote. This ensures branches exist on the server before we try
-// to create or look up PRs. Args that are pure PR numbers (not local
-// branch names) are skipped.
-func pushBranchArgs(cfg *config.Config, opts *linkOptions, args []string) error {
+// pushBranchArgs pushes all unresolved arguments that correspond to local
+// branches to the remote. This ensures branches exist on the server before we
+// try to create or look up PRs. Arguments already resolved to existing PRs are
+// skipped even if a local branch shares the same name.
+func pushBranchArgs(cfg *config.Config, opts *linkOptions, args []string, found []*resolvedArg) error {
 	var branches []string
-	for _, arg := range args {
+	for i, arg := range args {
+		if i < len(found) && found[i] != nil {
+			continue
+		}
 		exists, err := linkBranchExists(arg)
 		if err != nil {
 			cfg.Errorf("failed to check branch %s: %s", arg, err)
@@ -506,16 +518,71 @@ func validateArgs(args []string) error {
 	return nil
 }
 
-// findExistingPRs looks up existing PRs for each arg without creating any.
-// Returns a slice parallel to args where each entry is either a resolved PR
-// or nil (meaning the branch has no PR yet and one needs to be created).
-func findExistingPRs(cfg *config.Config, client github.ClientOps, args []string) ([]*resolvedArg, error) {
+// resolveDirectPRArgs resolves PR URLs and numeric PR arguments up front,
+// before local branches are pushed. Returns a slice parallel to args where
+// resolved PR identifiers are populated and unresolved branch arguments
+// (including numeric args with no matching PR) are nil.
+func resolveDirectPRArgs(cfg *config.Config, client github.ClientOps, args []string) ([]*resolvedArg, error) {
 	found := make([]*resolvedArg, len(args))
 
 	for i, arg := range args {
-		r, err := findExistingPR(cfg, client, arg)
-		if err != nil {
-			return nil, err
+		// If the arg is a PR URL, extract the number and look it up.
+		// Unlike numeric args, a URL can never be a valid branch name,
+		// so we error instead of falling through to branch lookup.
+		if n, ok := parsePRURL(arg); ok {
+			pr, err := client.FindPRByNumber(n)
+			if err != nil {
+				cfg.Errorf("failed to look up PR #%d: %v", n, err)
+				return nil, ErrAPIFailure
+			}
+			if pr == nil {
+				cfg.Errorf("PR #%d not found", n)
+				return nil, ErrInvalidArgs
+			}
+			found[i] = &resolvedArg{
+				branch:   pr.HeadRefName,
+				prNumber: pr.Number,
+				prURL:    pr.URL,
+				pr:       pr,
+			}
+			continue
+		}
+
+		// If numeric, try as PR number first.
+		if n, err := strconv.Atoi(arg); err == nil && n > 0 {
+			pr, err := client.FindPRByNumber(n)
+			if err != nil {
+				cfg.Errorf("failed to look up PR #%d: %v", n, err)
+				return nil, ErrAPIFailure
+			}
+			if pr != nil {
+				found[i] = &resolvedArg{
+					branch:   pr.HeadRefName,
+					prNumber: pr.Number,
+					prURL:    pr.URL,
+					pr:       pr,
+				}
+			}
+			// PR doesn't exist — leave nil to fall through to branch handling.
+		}
+	}
+
+	return found, nil
+}
+
+// findExistingPRs completes PR lookup for any branch args not already resolved
+// by resolveDirectPRArgs, without creating new PRs. Returns a slice parallel
+// to args where each entry is either a resolved PR or nil (meaning the branch
+// has no PR yet and one needs to be created).
+func findExistingPRs(cfg *config.Config, client github.ClientOps, args []string, found []*resolvedArg) ([]*resolvedArg, error) {
+	for i, arg := range args {
+		r := found[i]
+		if r == nil {
+			var err error
+			r, err = findExistingPRForBranch(cfg, client, arg)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if r != nil {
 			// Check for duplicate PR numbers
@@ -532,49 +599,9 @@ func findExistingPRs(cfg *config.Config, client github.ClientOps, args []string)
 	return found, nil
 }
 
-// findExistingPR looks up an existing PR for a single arg.
-// Returns nil if the arg is a branch with no open PR.
-func findExistingPR(cfg *config.Config, client github.ClientOps, arg string) (*resolvedArg, error) {
-	// If the arg is a PR URL, extract the number and look it up.
-	// Unlike numeric args, a URL can never be a valid branch name,
-	// so we error instead of falling through to branch lookup.
-	if n, ok := parsePRURL(arg); ok {
-		pr, err := client.FindPRByNumber(n)
-		if err != nil {
-			cfg.Errorf("failed to look up PR #%d: %v", n, err)
-			return nil, ErrAPIFailure
-		}
-		if pr == nil {
-			cfg.Errorf("PR #%d not found", n)
-			return nil, ErrInvalidArgs
-		}
-		return &resolvedArg{
-			branch:   pr.HeadRefName,
-			prNumber: pr.Number,
-			prURL:    pr.URL,
-			pr:       pr,
-		}, nil
-	}
-
-	// If numeric, try as PR number first
-	if n, err := strconv.Atoi(arg); err == nil && n > 0 {
-		pr, err := client.FindPRByNumber(n)
-		if err != nil {
-			cfg.Errorf("failed to look up PR #%d: %v", n, err)
-			return nil, ErrAPIFailure
-		}
-		if pr != nil {
-			return &resolvedArg{
-				branch:   pr.HeadRefName,
-				prNumber: pr.Number,
-				prURL:    pr.URL,
-				pr:       pr,
-			}, nil
-		}
-		// PR doesn't exist — fall through to branch name lookup
-	}
-
-	// Treat as branch name: look for an open PR
+// findExistingPRForBranch looks up an existing open PR for a branch name.
+// Returns nil if the branch has no open PR.
+func findExistingPRForBranch(cfg *config.Config, client github.ClientOps, arg string) (*resolvedArg, error) {
 	pr, err := client.FindPRForBranch(arg)
 	if err != nil {
 		cfg.Errorf("failed to look up PR for branch %s: %v", arg, err)
